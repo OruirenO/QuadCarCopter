@@ -161,6 +161,14 @@ protected:
     AP_Float Target_MAX_Velocity_X;
     AP_Float Target_MAX_Velocity_Z;
 
+    AP_Int8 _motor_dir_rear_left;
+    AP_Int8 _motor_dir_rear_right;
+    AP_Int8 _motor_dir_front_left;
+    AP_Int8 _motor_dir_front_right;
+    AP_Int8 _front_feedback_dir_left;
+    AP_Int8 _front_feedback_dir_right;
+    AP_Float _front_speed_p;
+
     AP_Float Target_Offset_SGF_B;
     AP_Float Target_Slope_SGF_R;
 
@@ -215,10 +223,6 @@ protected:
 
     uint8_t stop_balance_control;
 
-    ///////////////////////////////////////////////////////
-    int16_t motor_target_left_int;
-    int16_t motor_target_right_int;
-
     float control_balance, control_velocity, control_turn;
 
     float _dt;
@@ -228,7 +232,7 @@ protected:
     bool  alt_ok;
     float alt_cm;
 
-    bool Flag_Stop;
+    bool Flag_Stop = false;
 
     bool force_stop_balance_control;
 };

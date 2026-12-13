@@ -715,6 +715,8 @@ const AP_Param::Info Copter::var_info[] = {
     // @Path: Parameters.cpp
     GOBJECT(g2, "",  ParametersG2),
 
+    // @Group: BALA_
+    // @Path: ../libraries/AC_BalanceControl/AC_BalanceControl.cpp
     GOBJECTPTR(balanceControl, "BALA_", AC_BalanceControl),
 
     // @Group:

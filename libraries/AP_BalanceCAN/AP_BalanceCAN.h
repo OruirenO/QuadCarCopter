@@ -26,13 +26,30 @@ public:
   void init(uint8_t driver_index, bool enable_filters) override;
   bool add_interface(AP_HAL::CANIface *can_iface) override;
 
-  int16_t getSpeed(uint8_t id) { return real_speed[id]; }
+  struct MotorSpeed {
+    int16_t rpm;
+    bool fresh;
+  };
 
-  void setCurrent(uint8_t id, int16_t _cuur) { target_current[id] = _cuur; }
+  void getMotorSpeeds(MotorSpeed (&speeds)[4]);
 
-  int16_t getCurrent(uint8_t id) { return target_current[id]; }
+  int16_t getSpeed(uint8_t id) {
+    WITH_SEMAPHORE(_motor_sem);
+    return motor_feedback[id].rpm;
+  }
 
-  bool read_frame(AP_HAL::CANFrame &recv_frame, uint64_t timeout);
+  void setCurrent(uint8_t id, int16_t current) {
+    WITH_SEMAPHORE(_motor_sem);
+    target_current[id] = current;
+  }
+
+  void setCurrents(const int16_t (&currents)[4]);
+
+  int16_t getCurrent(uint8_t id) {
+    WITH_SEMAPHORE(_motor_sem);
+    return target_current[id];
+  }
+
   bool write_frame(AP_HAL::CANFrame &out_frame, uint64_t timeout);
 
   void update();
@@ -55,17 +72,25 @@ private:
 
   AP_Int8 _num_poles;
 
-  AP_HAL::CANIface *_can_iface;
+  AP_HAL::CANIface *_can_iface = nullptr;
   uint8_t _driver_index;
-  bool _initialized;
+  bool _initialized = false;
   char _thread_name[16];
 
-  void handle_moto_measure(AP_HAL::CANFrame &frame, uint8_t id);
+  bool read_frame(AP_HAL::CANFrame &recv_frame, uint64_t &timestamp_us, uint64_t timeout);
+  void handle_moto_measure(const AP_HAL::CANFrame &frame, uint8_t id, uint64_t timestamp_us);
   bool send_current(const int16_t d1, const int16_t d2, const int16_t d3,
                     const int16_t d4);
 
-  int16_t target_current[4];
-  int16_t real_speed[4];
+  struct MotorFeedback {
+    uint64_t timestamp_us;
+    int16_t rpm;
+    bool received;
+  };
+
+  HAL_Semaphore _motor_sem;
+  int16_t target_current[4]{};
+  MotorFeedback motor_feedback[4]{};
   uint8_t send_current_buffer[8];
 };
 

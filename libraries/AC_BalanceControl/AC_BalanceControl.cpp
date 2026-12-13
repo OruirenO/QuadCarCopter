@@ -8,6 +8,53 @@
 
 extern const AP_HAL::HAL& hal;
 
+namespace {
+
+// BalanceCAN uses zero-based slots for motor IDs 1 through 4.
+enum WheelSlot : uint8_t {
+    REAR_LEFT = 0,
+    REAR_RIGHT = 1,
+    FRONT_LEFT = 2,
+    FRONT_RIGHT = 3,
+};
+
+constexpr float SPEED_FEEDBACK_SCALE = 10000.0f;
+constexpr int16_t MAX_CURRENT_COMMAND = 10000;
+constexpr float MAX_FRONT_SPEED_TRIM = 0.25f;
+
+int8_t motor_direction(int8_t direction)
+{
+    return (direction == -1 || direction == 1) ? direction : 0;
+}
+
+int16_t motor_current(float wheel_command, int8_t direction, int16_t dead_zone)
+{
+    // A positive wheel command moves the vehicle forward. Apply the motor's polarity last.
+    const float scaled = wheel_command * MAX_CURRENT_COMMAND * direction;
+    const int16_t current = int16_t(constrain_float(scaled, -MAX_CURRENT_COMMAND, MAX_CURRENT_COMMAND));
+    if (current == 0) {
+        return 0;
+    }
+    const int16_t compensated = current + (current > 0 ? dead_zone : -dead_zone);
+    return constrain_int16(compensated, -MAX_CURRENT_COMMAND, MAX_CURRENT_COMMAND);
+}
+
+float match_front_speed(float side_command, float target_speed, const AP_BalanceCAN::MotorSpeed &feedback,
+                        int8_t feedback_direction, float gain)
+{
+    if (!feedback.fresh || feedback_direction == 0 || gain <= 0.0f) {
+        return side_command;
+    }
+
+    const float measured_speed = feedback.rpm * feedback_direction / SPEED_FEEDBACK_SCALE;
+    // Limit the correction so it cannot reverse the side command or add torque at zero.
+    const float limit = MIN(fabsf(side_command), MAX_FRONT_SPEED_TRIM);
+    const float trim = constrain_float(gain * (target_speed - measured_speed), -limit, limit);
+    return side_command + trim;
+}
+
+} // namespace
+
 // 定义用于控制泵的GPIO引脚编号
 // 注意: 选择一个可用的GPIO引脚，例如 55 对应 AUX5
 // #define HAL_GPIO_PUMP_PIN 51  // 使用适合你硬件的GPIO引脚
@@ -45,6 +92,55 @@ const AP_Param::GroupInfo AC_BalanceControl::var_info[] = {
     AP_GROUPINFO("SPY_CH", 14, AC_BalanceControl, _spray_ch, 10),
 
     AP_GROUPINFO("SPY_ANG", 15, AC_BalanceControl, _spray_angle, 45.0f),
+
+    // @Param: DIR_RL
+    // @DisplayName: Left rear wheel polarity
+    // @Description: Converts vehicle-forward commands and motor speed feedback for CAN motor 1. Zero disables this wheel.
+    // @Values: -1:Reversed,0:Disabled,1:Normal
+    // @User: Advanced
+    AP_GROUPINFO("DIR_RL", 16, AC_BalanceControl, _motor_dir_rear_left, 1),
+
+    // @Param: DIR_RR
+    // @DisplayName: Right rear wheel polarity
+    // @Description: Converts vehicle-forward commands and motor speed feedback for CAN motor 2. Zero disables this wheel.
+    // @Values: -1:Reversed,0:Disabled,1:Normal
+    // @User: Advanced
+    AP_GROUPINFO("DIR_RR", 17, AC_BalanceControl, _motor_dir_rear_right, -1),
+
+    // @Param: DIR_FL
+    // @DisplayName: Left front wheel polarity
+    // @Description: Converts vehicle-forward commands for CAN motor 3. Defaults to disabled. Set during a wheels-off-ground check.
+    // @Values: -1:Reversed,0:Disabled,1:Normal
+    // @User: Advanced
+    AP_GROUPINFO("DIR_FL", 18, AC_BalanceControl, _motor_dir_front_left, 0),
+
+    // @Param: DIR_FR
+    // @DisplayName: Right front wheel polarity
+    // @Description: Converts vehicle-forward commands for CAN motor 4. Defaults to disabled. Set during a wheels-off-ground check.
+    // @Values: -1:Reversed,0:Disabled,1:Normal
+    // @User: Advanced
+    AP_GROUPINFO("DIR_FR", 19, AC_BalanceControl, _motor_dir_front_right, 0),
+
+    // @Param: FBK_FL
+    // @DisplayName: Left front wheel speed feedback polarity
+    // @Description: Choose the sign that makes CAN motor 3 speed positive when the wheel rolls forward. Zero disables this speed correction.
+    // @Values: -1:Reversed,0:Disabled,1:Normal
+    // @User: Advanced
+    AP_GROUPINFO("FBK_FL", 20, AC_BalanceControl, _front_feedback_dir_left, 0),
+
+    // @Param: FBK_FR
+    // @DisplayName: Right front wheel speed feedback polarity
+    // @Description: Choose the sign that makes CAN motor 4 speed positive when the wheel rolls forward. Zero disables this speed correction.
+    // @Values: -1:Reversed,0:Disabled,1:Normal
+    // @User: Advanced
+    AP_GROUPINFO("FBK_FR", 21, AC_BalanceControl, _front_feedback_dir_right, 0),
+
+    // @Param: FSPD_P
+    // @DisplayName: Front wheel speed matching gain
+    // @Description: Proportional correction to front wheel drive from the speed difference to its rear wheel. Zero disables both corrections.
+    // @Range: 0 1
+    // @User: Advanced
+    AP_GROUPINFO("FSPD_P", 22, AC_BalanceControl, _front_speed_p, 0.25f),
 
     // AP_GROUPINFO("JOT_OFFSET_T", 13, AC_BalanceControl, Joint_Offset_B, AC_BALANCE_JOINT_OFS_B),
 
@@ -228,51 +324,35 @@ void AC_BalanceControl::update(void)
         return;
     }
 
-    // static float angle_y, angle_x, gyro_x,  gyro_y, gyro_z;
-    static float gyro_z;
-    static float wheel_left_f, wheel_right_f;
-    static float motor_target_left_f, motor_target_right_f;
-    const float  max_scale_value = 10000.0f;
+    pilot_control();
+    force_stop_balance_control = hal.rcin->read(CH_8) > 1700;
 
-    // angle_y = _ahrs->pitch;
-    // angle_x = _ahrs->roll;
-    // gyro_x  = _ahrs->get_gyro_latest()[0];
-    // gyro_y  = _ahrs->get_gyro_latest()[1];
-    gyro_z  = _ahrs->get_gyro_latest()[2];
+    const int8_t rear_left_dir = motor_direction(_motor_dir_rear_left.get());
+    const int8_t rear_right_dir = motor_direction(_motor_dir_rear_right.get());
 
-    // 转速缩小1000倍
-    wheel_left_f  = (float)balanceCAN->getSpeed(0) / max_scale_value;
-    wheel_right_f = -(float)balanceCAN->getSpeed(1) / max_scale_value;
+    AP_BalanceCAN::MotorSpeed speeds[4];
+    balanceCAN->getMotorSpeeds(speeds);
+    const float rear_left_speed = rear_left_dir * speeds[REAR_LEFT].rpm / SPEED_FEEDBACK_SCALE;
+    const float rear_right_speed = rear_right_dir * speeds[REAR_RIGHT].rpm / SPEED_FEEDBACK_SCALE;
+    control_velocity = velocity_controller(rear_left_speed, rear_right_speed);
+    control_turn = turn_controller(_ahrs->get_gyro_latest()[2]);
 
-    // 平衡PID控制 Gyro_Balance平衡角速度极性：前倾为正，后倾为负
-    // control_balance = angle_controller(angle_y, gyro_y);
-
-    // 速度环PID控制,记住，速度反馈是正反馈，就是小车快的时候要慢下来就需要再跑快一点
-    control_velocity = velocity_controller(wheel_left_f, wheel_right_f);
-
-    // 转向环PID控制
-    control_turn = turn_controller(gyro_z);
-
-    // motor值正数使小车前进，负数使小车后退, 范围【-1，1】
-    // motor_target_left_f  = control_balance + control_velocity + control_turn; // 计算左轮电机最终PWM
-    // motor_target_right_f = control_balance + control_velocity - control_turn; // 计算右轮电机最终PWM
-
-    motor_target_left_f  = control_velocity + control_turn; // 计算左轮电机最终PWM
-    motor_target_right_f = control_velocity - control_turn; // 计算右轮电机最终PWM
-
-    motor_target_left_int  = (int16_t)(motor_target_left_f * max_scale_value);
-    motor_target_right_int = -(int16_t)(motor_target_right_f * max_scale_value);
-    if(motor_target_left_int > 0){motor_target_left_int += 100;}
-   else {motor_target_left_int -=100;}
-    if(motor_target_right_int > 0){motor_target_right_int += 60;}
-   else {motor_target_right_int -= 60;}
-
-    // 最终的电机输入量
-    // balanceCAN->setCurrent(0, S_FG * (int16_t)motor_target_left_int);
-    // balanceCAN->setCurrent(1, S_FG * (int16_t)motor_target_right_int);
-
-    balanceCAN->setCurrent(0, (int16_t)motor_target_left_int);
-    balanceCAN->setCurrent(1, (int16_t)motor_target_right_int);
+    const float left_command = control_velocity + control_turn;
+    const float right_command = control_velocity - control_turn;
+    // Rear feedback remains the vehicle speed reference. Each front wheel corrects against its side.
+    const float front_gain = constrain_float(_front_speed_p.get(), 0.0f, 1.0f);
+    const float left_gain = rear_left_dir != 0 && speeds[REAR_LEFT].fresh ? front_gain : 0.0f;
+    const float right_gain = rear_right_dir != 0 && speeds[REAR_RIGHT].fresh ? front_gain : 0.0f;
+    const float front_left_command = match_front_speed(left_command, rear_left_speed, speeds[FRONT_LEFT],
+                                                       motor_direction(_front_feedback_dir_left.get()), left_gain);
+    const float front_right_command = match_front_speed(right_command, rear_right_speed, speeds[FRONT_RIGHT],
+                                                        motor_direction(_front_feedback_dir_right.get()), right_gain);
+    int16_t currents[4]{};
+    currents[REAR_LEFT] = motor_current(left_command, rear_left_dir, 100);
+    currents[REAR_RIGHT] = motor_current(right_command, rear_right_dir, 60);
+    currents[FRONT_LEFT] = motor_current(front_left_command, motor_direction(_motor_dir_front_left.get()), 0);
+    currents[FRONT_RIGHT] = motor_current(front_right_command, motor_direction(_motor_dir_front_right.get()), 0);
+    balanceCAN->setCurrents(currents);
 
     // 腿部滚转控制
     // roll_controller(angle_x, gyro_x);
@@ -282,9 +362,6 @@ void AC_BalanceControl::update(void)
 
     // 设置模式
     // set_control_mode();
-
-    // 遥控输入
-    pilot_control();
 
     // 喷雾舵机控制
     spray_control();
@@ -300,13 +377,6 @@ void AC_BalanceControl::update(void)
 
     // debug_info();
     // function_s();
-
-    if (hal.rcin->read(CH_8) > 1700) {
-        force_stop_balance_control = true;
-    } else {
-        force_stop_balance_control = false;
-    }
-
 
     // if (hal.rcin->read(CH_9) > 1700) {         
     //     // 打开喷墨泵，输出高PWM
